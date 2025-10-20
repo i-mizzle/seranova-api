@@ -1,0 +1,261 @@
+import { Request, Response } from "express"
+import { get } from "lodash";
+import * as response from "../responses"
+import { createTransaction, findAndUpdateTransaction, findTransaction, findTransactions } from "../service/transaction.service"
+import { addDays, generateCode } from "../utils/utils";
+import config from 'config';
+import { findUser } from "../service/user.service";
+import { findAndUpdateOrder, findOrder } from "../service/order.service";
+import { initiateTransaction, verifyTransaction } from "../service/integrations/paystack.service";
+import { OrderDocument } from "../model/order.model";
+import { SubscriptionPlanDocument } from "../model/subscription-plan.model";
+import { findSubscriptionPlan } from "../service/subscription-plan.service";
+import { findStore } from "../service/store.service";
+import { createSubscription, findAndUpdateSubscription, findSubscription, findSubscriptions } from "../service/subscription.service";
+import { SubscriptionDocument } from "../model/subscription.model";
+
+
+export const receivePaymentHandler = async (req: Request, res: Response) => {
+    try {
+        const userId = get(req, 'user._id');
+        // const invoiceCode = req.body.invoiceCode
+
+        const user = await findUser({_id: userId})
+        if(!user){
+            return response.notFound(res, {message: 'user not found'})
+        }
+        let userType = ""
+        if(user) {
+            userType = user.userType
+        }
+
+        const order = await findOrder({_id: req.body.order})
+        if(!order) {
+            return response.notFound(res, {message: 'order not found'})
+        }
+
+        if(req.body.status === 'successful') {
+            await findAndUpdateOrder({_id: order._id}, {paymentStatus: 'PAID', status: 'COMPLETED'}, {new:true})
+        }
+
+        if (req.currentStore) {
+
+            const currentSubscription = req.storeSubscription
+
+            const startOfMonth = new Date()
+            startOfMonth.setDate(1)
+            startOfMonth.setHours(0, 0, 0, 0)
+
+            const endOfMonth = new Date(startOfMonth)
+            endOfMonth.setMonth(endOfMonth.getMonth() + 1)
+
+            const storeTransactionsThisMonth = await findTransactions({
+                store: req.currentStore._id,
+                order: { $exists: true },
+                createdAt: { $gte: startOfMonth, $lt: endOfMonth }
+            }, 0, 0, '')
+
+            if (
+                currentSubscription?.subscriptionPlan.thresholds.transactionsPerMonth > 0 && 
+                storeTransactionsThisMonth.total >= currentSubscription?.subscriptionPlan.thresholds.transactionsPerMonth
+            ) {
+                return response.forbidden(res, {
+                    message: 'transactions threshold exceeded for your subscription, please upgrade.'
+                })
+            }
+        }
+        
+
+        const transactionReference = generateCode(18, false)
+        // const transactionProcessor = req.body.paymentChannel === 'ONLINE' ? 'FLUTTERWAVE' : 'CASHIER'
+
+        // CREATE TRANSACTION FIRST
+        const newTransaction = await createTransaction({
+            transactionReference,
+            createdBy: userId,
+            order: req.body.order,
+            amount: req.body.amount || order.total, 
+            processor: 'cashier',
+            status: req.body.status,
+            channel: req.body.channel,
+            receivingChannel: req.body.receivingChannel,
+            store: req.currentStore?._id
+        })
+
+        return response.created(res, newTransaction)
+
+    } catch (error) {
+        return response.error(res, error)
+    }
+}
+
+export const initializePaymentHandler = async (req: Request, res: Response) => {
+    try {
+        const userId = get(req, 'user._id');
+        const invoiceCode = req.body.invoiceCode
+        const currentStore = await findStore({subdomain: req.storeSubdomain})
+        if(!currentStore) {
+            return response.notFound(res, {message: 'store not found'})
+        }
+        const user = await findUser({_id: userId})
+        let userType = ""
+        if(user) {
+            userType = user.userType
+        }
+
+        let order: OrderDocument | null = null // await findInvoice({invoiceCode}, 'user')
+        let subscriptionPlan: SubscriptionPlanDocument | null = null
+        if(!req.body.subscriptionPlan){
+            order = await findOrder({_id: req.body.order})
+        }
+
+        if(req.body.subscriptionPlan) {
+            subscriptionPlan = await findSubscriptionPlan({_id: req.body.subscriptionPlan})
+        }
+        
+        if(!order && !subscriptionPlan) {
+            return response.notFound(res, {message: "order not found"})
+        }
+
+        const transactionReference = generateCode(18, false)
+        const transactionProcessor = req.body.paymentChannel === 'web' ? 'paystack' : 'cashier'
+
+        // CREATE TRANSACTION FIRST
+        const newTransaction = await createTransaction({
+            transactionReference,
+            createdBy: userId,
+            order: req.body.order, //invoice._id,
+            subscriptionPlan: req.body.subscriptionPlan,
+            amount: subscriptionPlan?.price || order?.total || 0, // order.amount,
+            processor: transactionProcessor,
+            channel: req.body.paymentChannel,
+            store: currentStore._id
+        })
+
+        const input = {
+            reference: newTransaction.transactionReference,
+            amount: newTransaction.amount, //order!.amount,
+            email: req.body.customer.email,
+            callbackUrl: req.body.callbackUrl
+        }
+
+        const purchaseObject = await initiateTransaction(input) as { data: any }
+        console.log('payment init data -> ', purchaseObject)
+        return response.created(res, purchaseObject.data.data)
+
+    } catch (error) {
+        return response.error(res, error)
+    }
+}
+
+export const verifyTransactionHandler = async (req: Request, res: Response) => {
+    try {
+        
+        const transactionReference = get(req, 'params.paystackReference');
+        const input = {
+            reference: transactionReference
+        }
+        const verification = await verifyTransaction(input)
+        console.log('---> ---> ', verification)
+        
+        if (verification.error) {
+            return response.handleErrorResponse(res, verification)
+        } else {
+            const verificationData: any = verification.data.data
+            const transaction = await findTransaction({transactionReference: verificationData.metadata.elevanaRef}, 'subscriptionPlan')
+            if(!transaction) {
+                return response.notFound(res, {message: 'invoice transaction not found'})
+            }
+            // const order = '' //await findInvoice(transaction!.invoice)
+
+            // if(!order || !transaction) {
+            //     return response.error(res, {message: 'error updating transaction'})
+            // }
+            
+            // update the transaction
+            const transactionStatus = verificationData.status
+
+            const updateObject = {
+                status: transactionStatus === 'success' ? 'successful' : transactionStatus,
+                processorData: verificationData,
+                processorTransactionId: verificationData.reference
+            }
+
+            await findAndUpdateTransaction({ _id: transaction._id }, updateObject, { new: true })
+            let subscription: SubscriptionDocument | null = null
+            if(transaction.subscriptionPlan) {
+                // find and deactivate any previously active plans for the stor
+                const activeSubscriptions = await findSubscriptions({store: transaction.store, active: true}, 0, 0)
+                if(activeSubscriptions.data.length > 0) {
+                    await Promise.all(activeSubscriptions.data.map(async (sub, subIndex) => {
+                        await findAndUpdateSubscription({_id: sub._id}, {active: false}, {new: true})
+                    }))
+                }
+                
+                const newSub = await createSubscription({
+                    store: transaction.store,
+                    subscriptionPlan: transaction.subscriptionPlan._id,
+                    expiryDate: addDays(30, new Date()), 
+                    active: true,
+                    authorization: verificationData.authorization
+                })
+
+                subscription = await findSubscription({_id: newSub._id}, 'subscriptionPlan')
+            }
+
+            return response.ok(res, {
+                verification: verificationData, 
+                subscription: subscription ? subscription : undefined
+            })
+        }
+        
+    } catch (error) {
+        return response.error(res, error)
+    }
+}
+
+export const flutterwaveWebhookHandler = async (req: Request, res: Response) => {
+    try {
+        const flutterwaveConfig: any = config.get('flutterwave') 
+        if (!req.headers['verif-hash'] || req.headers['verif-hash'] !== flutterwaveConfig.WEBHOOK_HASH) {
+            return response.error(res, {message: 'Hash not provided or invalid'})
+        } 
+
+        const transaction = await findTransaction({transactionReference: req.body.data.txRef}, '')
+
+        if(!transaction) {
+            return response.error(res, {message: 'transaction not found'})
+        }
+        
+        // update the transaction
+        const transactionStatus = req.body.data.status.toUpperCase()
+        const channelResponse = req.body.data
+
+        const updateObject = {
+            status: transactionStatus,
+            processorData: channelResponse
+        }
+
+        await findAndUpdateTransaction({ _id: transaction._id }, updateObject, { new: true })
+
+        
+        // if(req.body.data.status === 'successful') {
+        //     const invoice = await findInvoice(transaction.invoice)
+
+        //     if(!invoice) {
+        //         return response.error(res, {message: 'invoice not found'})
+        //     }
+            
+        //     const invoiceUpdate = {
+        //         status: transaction.amount === invoice.amount ? 'PAID' : 'PART_PAID'
+        //     }
+        //     await findAndUpdateInvoice({_id: invoice._id}, invoiceUpdate, {new: true})
+        // }
+
+        return response.ok(res, {data:'Transaction updated successfully'})
+    } catch (error) {
+        console.log(error)
+        response.error(res, error)
+    }
+
+}
